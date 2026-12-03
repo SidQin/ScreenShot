@@ -3,7 +3,7 @@
   "minimum_chrome_version": "88",
   "name": "ScreenShot - Full Page Capture",
   "short_name": "ScreenShot",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Full-page & region screenshot tool. Supports PNG/JPEG, clipboard copy, smart scrollable-area detection, infinite-scroll capture and in-page preview.",
   "permissions": [
     "activeTab",
@@ -42,6 +42,12 @@
         "mac": "Alt+Shift+S"
       },
       "description": "Capture full-page screenshot"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "screenshot-extension@local.dev",
+      "strict_min_version": "113.0"
     }
   }
 }

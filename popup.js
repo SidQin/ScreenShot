@@ -8,6 +8,20 @@ document.addEventListener('DOMContentLoaded', function () {
     cancelBtn.style.display = 'none';
   }
 
+  function showFinishBtn() {
+    if (!finishCaptureBtn) return;
+    finishCaptureBtn.style.display = 'block';
+    finishCaptureBtn.disabled = false;
+    finishCaptureBtn.textContent = '✅ 完成并拼接';
+  }
+
+  function hideFinishBtn() {
+    if (!finishCaptureBtn) return;
+    finishCaptureBtn.style.display = 'none';
+    finishCaptureBtn.disabled = false;
+    finishCaptureBtn.textContent = '✅ 完成并拼接';
+  }
+
   /* ══════════════════════════════════════════
    * 主题管理
    * ══════════════════════════════════════════ */
@@ -92,13 +106,13 @@ document.addEventListener('DOMContentLoaded', function () {
   /* ══════════════════════════════════════════
    * 文件名
    * ══════════════════════════════════════════ */
-  function getScreenshotFilename() {
+  function getScreenshotFilename(suffix = '') {
     const now = new Date();
     const pad = (n) => String(n).padStart(2, '0');
     const date = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
     const time = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
     const ext = imageFormat === 'jpeg' ? 'jpg' : 'png';
-    return `ScreenShot_${date}_${time}.${ext}`;
+    return `ScreenShot_${date}_${time}${suffix}.${ext}`;
   }
 
   /* ── DOM ── */
@@ -115,12 +129,27 @@ document.addEventListener('DOMContentLoaded', function () {
   const resultStatus = document.getElementById('result-status');
   const previewWrap  = document.getElementById('preview-wrap');
   const cancelBtn    = document.getElementById('cancel-btn');
+  const finishCaptureBtn = document.getElementById('finish-capture-btn');
+  /* 分辨率选择（下载/复制共用） */
+  const scaleRow     = document.getElementById('scale-row');
+  const scaleDimsEl  = document.getElementById('scale-dims');
 
   /* ── 取消截图按钮事件 ── */
   cancelBtn.addEventListener('click', () => {
     chrome.runtime.sendMessage({ action: 'cancelScreenshot' });
     cancelBtn.style.display = 'none';
+    hideFinishBtn();
     showStatus('正在取消截图...', 'info');
+  });
+
+  finishCaptureBtn.addEventListener('click', async () => {
+    if (finishCaptureBtn.disabled) return;
+    finishCaptureBtn.disabled = true;
+    finishCaptureBtn.textContent = '⏳ 正在收尾...';
+    showStatus('已请求结束采集，正在拼接长图，请稍候…', 'info');
+    try {
+      await sendMsg({ action: 'finishControlledCapture' });
+    } catch (_) {}
   });
 
   /* ── 图片格式选择 ── */
@@ -151,6 +180,35 @@ document.addEventListener('DOMContentLoaded', function () {
     });
   }
 
+  /* ── 分辨率选择（结果页，下载/复制共用） ── */
+  const CANVAS_MAX_SIDE = 16384;   // 剪贴板合成：保守上限（防大图编码爆内存）
+  const CANVAS_MAX_AREA = 120e6;   // 剪贴板合成：画布总像素安全上限
+  const DOWNLOAD_CANVAS_MAX_SIDE = 32767; // 下载单张合成：Chrome 画布单边硬上限
+  const DOWNLOAD_CANVAS_MAX_AREA = 268e6; // 下载单张合成：画布总面积上限（约 16384²）
+
+  function updateScaleDims() {
+    if (!scaleDimsEl) return;
+    if (!originalDims.w || !originalDims.h) { scaleDimsEl.textContent = ''; return; }
+    if (outputScale === 1) {
+      scaleDimsEl.textContent = `原始 ${originalDims.w}\u00d7${originalDims.h}`;
+    } else {
+      const w = Math.max(1, Math.round(originalDims.w * outputScale));
+      const h = Math.max(1, Math.round(originalDims.h * outputScale));
+      scaleDimsEl.textContent = `${originalDims.w}\u00d7${originalDims.h} \u2192 ${w}\u00d7${h}`;
+    }
+  }
+
+  function selectScale(scale, btn) {
+    outputScale = scale;
+    document.querySelectorAll('.scale-btn').forEach(b => b.classList.remove('selected'));
+    if (btn) btn.classList.add('selected');
+    updateScaleDims();
+  }
+
+  document.querySelectorAll('.scale-btn').forEach(btn => {
+    btn.addEventListener('click', () => selectScale(parseFloat(btn.dataset.scale) || 1, btn));
+  });
+
   /* view-select DOM */
   const regionsList       = document.getElementById('regions-list');
   const modeBtnFull       = document.getElementById('mode-btn-full');
@@ -161,6 +219,27 @@ document.addEventListener('DOMContentLoaded', function () {
   /* ── 状态 ── */
   let currentImageData = null;
   let currentTab       = null;
+
+  /* ── 截图结果归一化：单张 dataUrl 或 P0 分块对象 ── */
+  function isTiledImage(value) {
+    return !!(value && typeof value === 'object' &&
+      value.__ssTiled === true && Array.isArray(value.tiles) &&
+      value.tiles.length > 0);
+  }
+
+  function imageThumb(value) {
+    return isTiledImage(value) ? value.tiles[0] : value;
+  }
+
+  function imageMeta(value) {
+    if (!isTiledImage(value)) return null;
+    return {
+      width: Number(value.width) || 0,
+      height: Number(value.height) || 0,
+      tileHeights: Array.isArray(value.tileHeights) ? value.tileHeights : [],
+      format: value.format || imageFormat
+    };
+  }
   let selectedRounds   = 0;
   let detectedRegions  = [];   // background 返回的区域列表
   let selectedRegion   = null; // 当前选中的区域对象 { selector, label, ... }
@@ -168,8 +247,10 @@ document.addEventListener('DOMContentLoaded', function () {
   /* 图片格式与质量 */
   let imageFormat  = 'png';   // 'png' | 'jpeg'
   let jpegQuality  = 92;      // 50–100，仅 jpeg 时有效
-  /* 区域截图时的无限滚动上下文 */
-  let regionInfiniteCtx = null; // { selector }
+  /* 分辨率输出缩放：下载/复制时应用到最终图片，1 = 原始像素不重编码 */
+  let outputScale  = 1;
+  /* 原始捕获图尺寸（像素），由 showResultView 异步测量 */
+  let originalDims = { w: 0, h: 0 };
   /* 记录进入截图前的视图，用于重新截图返回 */
   let previousViewBeforeCapture = 'capture'; // 'capture' | 'select'
 
@@ -220,7 +301,14 @@ document.addEventListener('DOMContentLoaded', function () {
 
   async function openFullPreview() {
     if (!currentImageData || !currentTab) return;
-    chrome.runtime.sendMessage({ action: 'openPreview', tabId: currentTab.id, dataUrl: currentImageData });
+    const payload = { action: 'openPreview', tabId: currentTab.id };
+    if (isTiledImage(currentImageData)) {
+      payload.tiles = currentImageData.tiles;
+      payload.meta = imageMeta(currentImageData);
+    } else {
+      payload.dataUrl = currentImageData;
+    }
+    chrome.runtime.sendMessage(payload);
     setTimeout(() => window.close(), 80);
   }
   previewWrap.addEventListener('click', openFullPreview);
@@ -376,8 +464,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function setMode(mode) {
     currentMode = mode;
-    modeBtnFull.classList.toggle('selected',   mode === 'full');
-    modeBtnRegion.classList.toggle('selected', mode === 'region');
+    modeBtnFull.classList.toggle('selected',    mode === 'full');
+    modeBtnRegion.classList.toggle('selected',  mode === 'region');
     /* 确认按钮：区域截图时需已选中区域 */
     updateConfirmBtn();
   }
@@ -440,33 +528,16 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   /* ──────────────────────────────────────────
-   * 区域截图流程（含区域无限滚动检测）
+   * 区域截图流程：直接开始采集
+   * 无限滚动区域由自动步进边滚动边跟随内容增长，需要收尾时在主控制页
+   * 点「完成并拼接」；不再先插入「检测是否无限滚动」的确认页。
    * ────────────────────────────────────────── */
   async function doRegionFlow(selector) {
-    captureBtn.disabled = true;
-    captureBtn.textContent = '⏳ 检测中...';
-    showStatus('正在检测区域类型...', 'info');
-
-    let isInfinite = false;
-    try {
-      const resp = await sendMsg({ action: 'detectRegionInfiniteScroll', tabId: currentTab.id, selector });
-      isInfinite = resp && resp.success && resp.isInfinite;
-    } catch (_) {}
-
-    resetCaptureBtn();
-
-    if (isInfinite) {
-      regionInfiniteCtx = { selector };
-      /* 复用无限滚动弹层 */
-      showInfiniteView(true);
-    } else {
-      await doCaptureRegion(selector, 0);
-    }
+    await doCaptureRegion(selector, 0);
   }
 
   /* ── 无限滚动弹层：取消 ── */
   infiniteCancelBtn.addEventListener('click', () => {
-    regionInfiniteCtx = null;
     viewInfinite.style.display = 'none';
 
     // 检查是否从 select 视图进入
@@ -508,14 +579,8 @@ document.addEventListener('DOMContentLoaded', function () {
     // 如果从 select 视图进入，保持 previousViewBeforeCapture = 'select'
     // 如果直接从首页进入（无可滚动区域但页面是无限滚动），保持为 'capture'
 
-    if (regionInfiniteCtx) {
-      const { selector } = regionInfiniteCtx;
-      regionInfiniteCtx = null;
-      await doCaptureRegion(selector, selectedRounds);
-    } else {
-      if (!currentTab) return;
-      await doCapture(currentTab.id, selectedRounds);
-    }
+    if (!currentTab) return;
+    await doCapture(currentTab.id, selectedRounds);
   });
 
   /* ──────────────────────────────────────────
@@ -523,6 +588,7 @@ document.addEventListener('DOMContentLoaded', function () {
    * ────────────────────────────────────────── */
   async function doCapture(tabId, scrollRounds) {
     try {
+      document.body.classList.add('capturing');
       captureBtn.disabled = true;
       captureBtn.textContent = '⏳ 正在截图...';
       showCancelBtn();
@@ -543,6 +609,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     } catch (error) {
       console.error('整页截图错误:', error);
+      document.body.classList.remove('capturing');
       hideCancelBtn();
       showStatus('截图失败：' + error.message, 'error');
       resetCaptureBtn();
@@ -554,9 +621,11 @@ document.addEventListener('DOMContentLoaded', function () {
    * ────────────────────────────────────────── */
   async function doCaptureRegion(selector, scrollRounds) {
     try {
+      document.body.classList.add('capturing');
       captureBtn.disabled = true;
       captureBtn.textContent = '⏳ 正在截图...';
       showCancelBtn();
+      showFinishBtn();
       const hint = scrollRounds > 0 ? `（含 ${scrollRounds} 轮加载）` : '';
       showStatus(`正在截取区域...${hint}`, 'info');
 
@@ -570,11 +639,14 @@ document.addEventListener('DOMContentLoaded', function () {
       currentImageData = imageData;
       try { chrome.storage.session.set({ ss_preview_data: imageData, ss_preview_tab_id: currentTab ? currentTab.id : null }); } catch (_) {}
       hideCancelBtn();
+      hideFinishBtn();
       showResultView(imageData);
 
     } catch (error) {
       console.error('区域截图错误:', error);
+      document.body.classList.remove('capturing');
       hideCancelBtn();
+      hideFinishBtn();
       showStatus('截图失败：' + error.message, 'error');
       resetCaptureBtn();
     }
@@ -583,15 +655,80 @@ document.addEventListener('DOMContentLoaded', function () {
   /* ──────────────────────────────────────────
    * 下载
    * ────────────────────────────────────────── */
+  /* 下载：优先走 chrome.downloads（扩展权限，不受浏览器「多个自动下载」拦截）；
+     blob URL 避免超长 data: URL。失败时退回锚点下载同一份 blob。 */
+  async function downloadBlobObject(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    try {
+      const res = await sendMsg({ action: 'downloadBlob', url, filename });
+      if (!res || !res.success) throw new Error((res && res.error) || '下载失败');
+    } catch (err) {
+      console.warn('downloads API 下载失败，退回锚点下载:', err);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+  }
+
+  async function downloadByUrl(dataUrl, filename) {
+    const blob = await (await fetch(dataUrl)).blob();
+    await downloadBlobObject(blob, filename);
+  }
+
   downloadBtn.addEventListener('click', async function () {
     if (!currentImageData) return;
     downloadBtn.disabled = true;
     downloadBtn.textContent = '⏳ 下载中...';
     try {
-      const a = document.createElement('a');
-      a.href = currentImageData; a.download = getScreenshotFilename();
-      a.style.display = 'none'; document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      showResultStatus('✅ 图片已保存', 'ok');
+      if (isTiledImage(currentImageData)) {
+        // 目标：保存「合成后的一张图」。在 Chrome 单画布硬上限内按所选比例合成；
+        // 超出才按比例缩小（明确提示）；合成失败才回退分段下载。
+        let composed = null;
+        try {
+          composed = await composeTiledImage(outputScale, {
+            maxSide: DOWNLOAD_CANVAS_MAX_SIDE, maxArea: DOWNLOAD_CANVAS_MAX_AREA
+          });
+        } catch (composeErr) {
+          console.warn('单张合成为失败，回退分段下载:', composeErr);
+        }
+        if (composed) {
+          await downloadBlobObject(composed.blob, getScreenshotFilename(scaleFileSuffix()));
+          if (composed.scale < outputScale) {
+            showResultStatus(
+              `⚠️ 长图 ${composed.fullWidth}×${composed.fullHeight} 超过单张画布上限，已按原图 ${Math.round(composed.scale * 100)}% 合成下载（${composed.width}×${composed.height}）`,
+              'ok'
+            );
+          } else {
+            showResultStatus(
+              `✅ 图片已保存（${composed.width}×${composed.height}${outputScale !== 1 ? `，${outputScale}×` : ''}）`,
+              'ok'
+            );
+          }
+          return;
+        }
+        // 兜底：分段下载（每段独立文件）
+        const { dataUrls, scaled } = await buildScaledImages();
+        const base = getScreenshotFilename(scaleFileSuffix()).replace(/\.[^.]+$/, '');
+        const ext = imageFormat === 'jpeg' ? 'jpg' : 'png';
+        for (let i = 0; i < dataUrls.length; i++) {
+          await downloadByUrl(dataUrls[i], `${base}_part${i + 1}of${dataUrls.length}.${ext}`);
+        }
+        showResultStatus(`✅ 已保存 ${dataUrls.length} 段长图` + (scaled ? `（${outputScale}×）` : ''), 'ok');
+      } else {
+        const one = await buildScaledDataUrl();
+        await downloadByUrl(one.dataUrl, getScreenshotFilename(scaleFileSuffix()));
+        showResultStatus(
+          `✅ 图片已保存（${Math.round(originalDims.w * outputScale)}×${Math.round(originalDims.h * outputScale)}` +
+          `${outputScale !== 1 ? `，${outputScale}×` : ''}）`,
+          'ok'
+        );
+      }
     } catch (err) {
       showResultStatus('❌ 下载失败：' + err.message, 'err');
     } finally {
@@ -608,12 +745,42 @@ document.addEventListener('DOMContentLoaded', function () {
     copyBtn.disabled = true;
     copyBtn.textContent = '⏳ 复制中...';
     try {
-      const blob = await (await fetch(currentImageData)).blob();
+      // 分块长图先合成为一张：画布安全尺寸内保持所选比例不变，超限才按比例缩小。
+      let blob;
+      let copyScale = outputScale;
+      let outW = Math.round(originalDims.w * outputScale);
+      let outH = Math.round(originalDims.h * outputScale);
+      let fullW = outW;
+      let fullH = outH;
+      if (isTiledImage(currentImageData)) {
+        const composed = await composeTiledImage(outputScale, {
+          maxSide: CANVAS_MAX_SIDE, maxArea: CANVAS_MAX_AREA
+        });
+        blob = composed.blob;
+        copyScale = composed.scale;
+        outW = composed.width;
+        outH = composed.height;
+        fullW = composed.fullWidth;
+        fullH = composed.fullHeight;
+      } else {
+        const one = await buildScaledDataUrl();
+        blob = await (await fetch(one.dataUrl)).blob();
+      }
       await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
-      showResultStatus('✅ 已复制到剪切板', 'ok');
+      if (copyScale < outputScale) {
+        showResultStatus(
+          `⚠️ 长图 ${fullW}×${fullH} 超过画布上限，已按原图 ${Math.round(copyScale * 100)}% 复制（${outW}×${outH}）；完整分辨率请用「下载图片」`,
+          'ok'
+        );
+      } else {
+        showResultStatus(
+          `✅ 已复制到剪切板（${outW}×${outH}${outputScale !== 1 ? `，${outputScale}×` : ''}）`,
+          'ok'
+        );
+      }
     } catch (err) {
       console.error('复制失败:', err);
-      showResultStatus('❌ 复制失败，请尝试下载', 'err');
+      showResultStatus('❌ 复制失败：' + err.message, 'err');
     } finally {
       copyBtn.disabled = false;
       copyBtn.textContent = '📋 复制到剪切板';
@@ -710,25 +877,187 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   function showResultView(imageData) {
-    previewImg.src = imageData;
+    document.body.classList.remove('capturing');
+    const tiled = isTiledImage(imageData);
+    const meta = tiled ? imageMeta(imageData) : null;
+    previewImg.src = imageThumb(imageData);
     showView('result');
     resultStatus.className = 'result-status';
+    /* 测量原始尺寸并刷新分辨率提示（dataUrl 解码后才有 naturalWidth） */
+    originalDims = { w: 0, h: 0 };
+    updateScaleDims();
+    if (tiled) {
+      // 分块长图：整体尺寸来自 stitch 元信息，缩略图只展示第一段。
+      previewImg.onload = null;
+      originalDims = { w: meta.width || 0, h: meta.height || 0 };
+      updateScaleDims();
+      if (imageData.tiles.length > 1) {
+        showResultStatus(
+          `长图已分为 ${imageData.tiles.length} 段（预览仅显示第 1 段，下载将保存全部）`,
+          'ok'
+        );
+      }
+    } else if (previewImg.naturalWidth > 0) {
+      originalDims = { w: previewImg.naturalWidth, h: previewImg.naturalHeight };
+      updateScaleDims();
+    } else {
+      previewImg.onload = () => {
+        originalDims = { w: previewImg.naturalWidth, h: previewImg.naturalHeight };
+        updateScaleDims();
+      };
+    }
   }
 
-  function showInfiniteView(isRegion) {
-    /* 更新弹层提示文字（区域 vs 整页） */
+  /**
+   * 按当前 outputScale 重编码截图。
+   * scale === 1 时直接返回原始 dataUrl（不重编码，零画质损失）；
+   * 其他倍率解码后经 canvas 缩放，按 imageFormat/jpegQuality 重编码。
+   * @returns {{dataUrl: string, scaled: boolean}}
+   */
+  async function buildScaledDataUrl() {
+    if (outputScale === 1) return { dataUrl: currentImageData, scaled: false };
+    const w = Math.max(1, Math.round(originalDims.w * outputScale));
+    const h = Math.max(1, Math.round(originalDims.h * outputScale));
+    if (w > CANVAS_MAX_SIDE || h > CANVAS_MAX_SIDE || w * h > CANVAS_MAX_AREA) {
+      throw new Error(`分辨率过高（${w}\u00d7${h}），超出画布限制，请选择更小的倍率`);
+    }
+    const img = new Image();
+    img.src = currentImageData;
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, w, h);
+    const mime = imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
+    return { dataUrl: canvas.toDataURL(mime, jpegQuality / 100), scaled: true };
+  }
+
+  /** 分辨率倍率 \u2260 1 时在文件名中标注，便于区分多版本 */
+  /**
+   * 下载用：返回一组图片。
+   * 单图 → 1 个 dataUrl；分块长图 → 逐段缩放（不把整图塞进一张画布）。
+   */
+  async function buildScaledImages() {
+    if (!isTiledImage(currentImageData)) {
+      const one = await buildScaledDataUrl();
+      return { dataUrls: [one.dataUrl], scaled: one.scaled };
+    }
+    const meta = imageMeta(currentImageData);
+    if (outputScale === 1) {
+      return { dataUrls: currentImageData.tiles.slice(), scaled: false };
+    }
+    const w = Math.max(1, Math.round((meta.width || originalDims.w) * outputScale));
+    const dataUrls = [];
+    for (let i = 0; i < currentImageData.tiles.length; i++) {
+      const img = new Image();
+      img.src = currentImageData.tiles[i];
+      await img.decode();
+      const tileH = meta.tileHeights[i] || img.naturalHeight ||
+        Math.round(originalDims.h / currentImageData.tiles.length);
+      const h = Math.max(1, Math.round(tileH * outputScale));
+      if (w > CANVAS_MAX_SIDE || h > CANVAS_MAX_SIDE || w * h > CANVAS_MAX_AREA) {
+        throw new Error(`分辨率过高（${w}×${h}），超出画布限制，请选择更小的倍率`);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, w, h);
+      const mime = imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
+      dataUrls.push(canvas.toDataURL(mime, jpegQuality / 100));
+    }
+    return { dataUrls, scaled: true };
+  }
+
+  /**
+   * 分块长图合成一张（下载 / 复制共用）。
+   * 在 limits 画布上限内保持所选比例；超限则按比例缩小，并返回实际比例与尺寸。
+   * 返回 Blob（大图避免再生成一份超长 base64 字符串）。
+   */
+  async function composeTiledImage(scale, limits) {
+    const maxSide = (limits && limits.maxSide) || CANVAS_MAX_SIDE;
+    const maxArea = (limits && limits.maxArea) || CANVAS_MAX_AREA;
+    const meta = imageMeta(currentImageData);
+    const tiles = currentImageData.tiles;
+
+    // 尺寸：优先用拼接元信息；缺失时逐段解码补全（不保留位图，随后重新解码绘制）。
+    let baseW = Math.max(0, meta.width || 0);
+    let natHeights = meta.tileHeights.length === tiles.length
+      ? meta.tileHeights.map(h => Math.max(1, h))
+      : [];
+    let baseH = Math.max(0, meta.height || 0);
+    if (!baseW || natHeights.length !== tiles.length || !baseH) {
+      natHeights = [];
+      for (const src of tiles) {
+        const bmp = await createImageBitmap(await (await fetch(src)).blob());
+        if (!baseW) baseW = bmp.width;
+        natHeights.push(bmp.height);
+        bmp.close();
+      }
+      if (!baseH) baseH = natHeights.reduce((sum, v) => sum + v, 0);
+    }
+    baseW = Math.max(1, baseW);
+    baseH = Math.max(1, baseH);
+
+    const fitScale = Math.max(0.05, Math.min(
+      scale,
+      maxSide / baseW,
+      maxSide / baseH,
+      Math.sqrt(maxArea / (baseW * baseH))
+    ));
+    const w = Math.max(1, Math.round(baseW * fitScale));
+    const tileHeights = natHeights.map(h => Math.max(1, Math.round(h * fitScale)));
+    const h = tileHeights.reduce((sum, v) => sum + v, 0);
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    // 逐段解码 → 绘制 → 立即 close，避免所有段的位图同时常驻内存。
+    let y = 0;
+    for (let i = 0; i < tiles.length; i++) {
+      const bmp = await createImageBitmap(await (await fetch(tiles[i])).blob());
+      ctx.drawImage(bmp, 0, 0, bmp.width, bmp.height, 0, y, w, tileHeights[i]);
+      y += tileHeights[i];
+      bmp.close();
+    }
+    const mime = imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob(b => {
+        if (b) resolve(b);
+        else reject(new Error('图片编码失败（尺寸过大），请降低分辨率后重试'));
+      }, mime, imageFormat === 'jpeg' ? jpegQuality / 100 : undefined);
+    });
+    // 尽早释放画布像素内存
+    canvas.width = 0; canvas.height = 0;
+    return {
+      blob,
+      scale: fitScale,
+      width: w, height: h,
+      fullWidth: Math.max(1, Math.round(baseW * scale)),
+      fullHeight: Math.max(1, Math.round(baseH * scale))
+    };
+  }
+
+  function scaleFileSuffix() {
+    return outputScale === 1 ? '' : `_${outputScale}x`;
+  }
+
+  function showInfiniteView() {
+    /* 仅整页截图会进入该弹层；区域截图直接开始自动步进 */
     const h2 = viewInfinite.querySelector('h2');
     const p  = viewInfinite.querySelector('.infinite-header p');
-    if (isRegion) {
-      h2.textContent = '检测到无限滚动区域';
-    } else {
-      h2.textContent = '检测到无限滚动页面';
-    }
+    const roundsLabel = viewInfinite.querySelector('.scroll-rounds-label');
+    const roundsHint = viewInfinite.querySelector('.infinite-hint');
+    h2.textContent = '检测到无限滚动页面';
+    roundsLabel.textContent = '选择额外滚动加载轮次：';
+    roundsHint.textContent = '每轮滚到底部等待约 1-2 秒，轮次越多截图时间越长。';
     // 安全构建含 <br> 的文本
     p.textContent = '';
-    p.appendChild(document.createTextNode(isRegion
-      ? '该区域会随滚动持续加载更多内容，'
-      : '该页面会随滚动持续加载更多内容，'));
+    p.appendChild(document.createTextNode('该页面会随滚动持续加载更多内容，'));
     p.appendChild(document.createElement('br'));
     p.appendChild(document.createTextNode('截图前可选择额外加载轮次。'));
     /* 重置轮次选择为 0 */

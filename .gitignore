@@ -6,3 +6,6 @@ package.json
 .DS_Store
 deliverables/
 overview.md
+.trae/
+__pycache__/
+*.pyc

@@ -18,7 +18,10 @@
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
       color: white;
-      overflow: hidden;
+      /* Chrome popup 最高 600px：内容超出时允许滚动，避免底部按钮被裁掉 */
+      max-height: 600px;
+      overflow-x: hidden;
+      overflow-y: auto;
       transition: background 0.4s ease;
     }
 
@@ -574,6 +577,51 @@
       border-color: rgba(255, 59, 48, 0.55);
     }
 
+    /* 完成并拼接（区域自动采集时显示） */
+    .finish-capture-btn {
+      margin-top: 10px;
+      width: 100%;
+      padding: 10px;
+      background: rgba(52, 199, 89, 0.22);
+      color: white;
+      border: 1.5px solid rgba(52, 199, 89, 0.55);
+      border-radius: 10px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.2s;
+      display: none;
+    }
+
+    .finish-capture-btn:hover {
+      background: rgba(52, 199, 89, 0.38);
+      border-color: rgba(52, 199, 89, 0.75);
+    }
+
+    .finish-capture-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    body.theme-glass .finish-capture-btn {
+      background: rgba(52, 199, 89, 0.15);
+      color: #1d7a3a;
+      border-color: rgba(52, 199, 89, 0.4);
+    }
+
+    /* ───── 截图进行中：收起说明区块，保证「完成/取消」按钮完整可见 ───── */
+    body.capturing .icon-container,
+    body.capturing .debugger-tip,
+    body.capturing .features,
+    body.capturing .format-row {
+      display: none;
+    }
+
+    body.capturing #view-capture { padding-bottom: 16px; }
+    body.capturing .header { margin-bottom: 10px; }
+    body.capturing .capture-btn { margin-bottom: 0; }
+    body.capturing .status { margin-top: 10px; }
+
     /* ───── 图片格式选择 ───── */
     .format-row {
       display: flex;
@@ -614,6 +662,17 @@
       background: rgba(255,255,255,0.9);
       color: #5a4fcf;
       border-color: rgba(255,255,255,0.9);
+    }
+
+    /* ───── 分辨率选择（结果页，下载/复制共用） ───── */
+    #scale-row .fmt-btn { min-width: 44px; }
+
+    .scale-dims {
+      font-size: 11px;
+      opacity: 0.6;
+      font-weight: 500;
+      margin-left: auto;
+      white-space: nowrap;
     }
 
     .quality-wrap {
@@ -1200,6 +1259,7 @@
 
       <div id="status" class="status"></div>
 
+      <button id="finish-capture-btn" class="finish-capture-btn" style="display:none;">✅ 完成并拼接</button>
       <button id="cancel-btn" class="cancel-btn" style="display:none;">✕ 取消截图</button>
     </div>
 
@@ -1210,6 +1270,17 @@
       <div class="preview-wrap" id="preview-wrap" title="点击全屏预览">
         <img id="preview-img" src="" alt="截图预览" />
         <div class="preview-zoom-hint">🔍</div>
+      </div>
+
+      <div class="format-row" id="scale-row">
+        <span class="format-label">分辨率</span>
+        <div class="format-btns" id="scale-btns">
+          <button class="fmt-btn scale-btn" data-scale="0.5" title="输出尺寸缩小一半，文件更小">0.5×</button>
+          <button class="fmt-btn scale-btn selected" data-scale="1" title="原始捕获分辨率（不做缩放）">1× 原始</button>
+          <button class="fmt-btn scale-btn" data-scale="1.5" title="放大到 1.5 倍">1.5×</button>
+          <button class="fmt-btn scale-btn" data-scale="2" title="放大到 2 倍">2×</button>
+        </div>
+        <span id="scale-dims" class="scale-dims"></span>
       </div>
 
       <div class="action-buttons-wrap">
